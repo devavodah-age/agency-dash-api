@@ -82,23 +82,30 @@ function createIntegration({db,fetchImpl=fetch,env=process.env}) {
     if(!mediaUrlValue)throw fail('A Meta não disponibilizou o arquivo de mídia original para este anúncio.',404);
     return {schemaVersion:1,reference:link.reference,adId,mediaType,mediaUrl:mediaUrlValue,posterUrl};
   }
-  async function results(link,query){
-    const period=range(query),account=await graph(`act_${link.meta_account_id}`,link.access_token,{fields:'currency,timezone_name'});
-    if(!/^[A-Z]{3}$/.test(account.currency||'')||typeof account.timezone_name!=='string')throw fail('Moeda ou fuso da conta indisponíveis.');
-    try{new Intl.DateTimeFormat('pt-BR',{timeZone:account.timezone_name});}catch{throw fail('Fuso da conta indisponível.');}
+  async function accountInsights(link,period){
     const days=[];let after;const seen=new Set();
     for(let page=0;page<10;page++){
       const payload=await graph(`act_${link.meta_account_id}/insights`,link.access_token,{fields:'date_start,date_stop,spend,clicks,impressions,actions',level:'account',time_increment:'1',time_range:JSON.stringify({since:period.from,until:period.to}),limit:'100',...(after?{after}:{})});
       if(!Array.isArray(payload.data))throw fail('Resposta incompleta da Meta.');
       for(const row of payload.data){const day=normalizeDay(row);if(day.day<period.from||day.day>period.to||!/^\d{4}-\d{2}-\d{2}$/.test(day.day||'')||seen.has(day.day))throw fail('Datas inconsistentes da Meta.');seen.add(day.day);days.push(day);}
       if(!payload.paging?.next)break;
-      const next=payload.paging?.cursors?.after;
-      if(!next||next===after||page===9)throw fail('Consulta incompleta; reduza o período.');after=next;
+      const next=payload.paging?.cursors?.after;if(!next||next===after||page===9)throw fail('Consulta incompleta; reduza o período.');after=next;
     }
+    return days;
+  }
+  async function results(link,query){
+    const period=range(query);
+    const [account,days,adResult]=await Promise.all([
+      graph(`act_${link.meta_account_id}`,link.access_token,{fields:'currency,timezone_name'}),
+      accountInsights(link,period),
+      adBreakdown(link,period).then(ads=>({ads,adsState:'available'})).catch(()=>({ads:[],adsState:'unavailable'}))
+    ]);
+    if(!/^[A-Z]{3}$/.test(account.currency||'')||typeof account.timezone_name!=='string')throw fail('Moeda ou fuso da conta indisponíveis.');
+    try{new Intl.DateTimeFormat('pt-BR',{timeZone:account.timezone_name});}catch{throw fail('Fuso da conta indisponível.');}
     const totals={spend:0,clicks:0,impressions:0,metaLeads:0,conversations:0};
     for(const day of days)for(const field of Object.keys(totals))totals[field]+=day[field];
     totals.spend=Math.round(totals.spend*100)/100;
-    let ads=[],adsState='available';try{ads=await adBreakdown(link,period);}catch{adsState='unavailable';}
+    const {ads,adsState}=adResult;
     return {schemaVersion:1,reference:link.reference,...period,currency:account.currency,timezone:account.timezone_name,totals,days:days.sort((a,b)=>a.day.localeCompare(b.day)),ads,adsState,updatedAt:new Date().toISOString()};
   }
   return {authorize,results,preview};
