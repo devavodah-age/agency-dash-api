@@ -8,6 +8,7 @@ function range(query){
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
 function actionCount(actions,names){for(const name of names){const action=(actions||[]).find(row=>row.action_type===name);if(action)return nonnegative(action.value);}return 0;}
 function nonnegative(value){const n=Number(value??0);if(!Number.isFinite(n)||n<0)throw fail('Métrica indisponível.');return n;}
+function mediaUrl(value){if(typeof value!=='string'||value.length>4000)return null;try{const url=new URL(value);return url.protocol==='https:'&&!url.username&&!url.password&&/(?:^|\.)(?:fbcdn\.net|fbsbx\.com|facebook\.com)$/i.test(url.hostname)?url.toString():null;}catch{return null;}}
 function normalizeDay(row){if(row.spend==null||row.clicks==null||row.impressions==null)throw fail('Resposta incompleta da Meta.');return {day:row.date_start,spend:nonnegative(row.spend),clicks:nonnegative(row.clicks),impressions:nonnegative(row.impressions),
   metaLeads:actionCount(row.actions,['lead','onsite_conversion.lead_grouped','offsite_conversion.fb_pixel_lead']),
   conversations:actionCount(row.actions,['onsite_conversion.messaging_conversation_started_7d','messaging_conversation_started'])};}
@@ -54,20 +55,32 @@ function createIntegration({db,fetchImpl=fetch,env=process.env}) {
     }
     const top=rows.sort((a,b)=>b.spend-a.spend||b.results-a.results).slice(0,30);
     const thumbnailRows=await Promise.all(top.slice(0,12).map(async ad=>{
-      try{const detail=await graph(ad.id,link.access_token,{fields:'account_id,creative{thumbnail_url}'});if(String(detail.account_id)!==String(link.meta_account_id))return {...ad,thumbnailUrl:null};const thumbnail=detail.creative?.thumbnail_url||null;return {...ad,thumbnailUrl:typeof thumbnail==='string'&&thumbnail.startsWith('https://')?thumbnail:null};}
-      catch{return {...ad,thumbnailUrl:null};}
+      try{
+        const detail=await graph(ad.id,link.access_token,{fields:'account_id,creative{thumbnail_url,image_url,object_story_spec,asset_feed_spec}'});
+        if(String(detail.account_id)!==String(link.meta_account_id))return {...ad,thumbnailUrl:null};
+        const creative=detail.creative||{},story=creative.object_story_spec||{},videoId=story.video_data?.video_id||creative.asset_feed_spec?.videos?.[0]?.video_id;
+        const thumbnailUrl=mediaUrl(creative.image_url)||mediaUrl(creative.thumbnail_url);
+        if(videoId&&/^\d{5,30}$/.test(String(videoId))){
+          try{const video=await graph(String(videoId),link.access_token,{fields:'source,picture'});return {...ad,thumbnailUrl:mediaUrl(video.picture)||thumbnailUrl,mediaType:'video',mediaUrl:mediaUrl(video.source)};}catch{return {...ad,thumbnailUrl,mediaType:'video',mediaUrl:null};}
+        }
+        return {...ad,thumbnailUrl,mediaType:thumbnailUrl?'image':null,mediaUrl:mediaUrl(creative.image_url)};
+      }catch{return {...ad,thumbnailUrl:null,mediaType:null,mediaUrl:null};}
     }));
     const withThumbnailById=new Map(thumbnailRows.map(ad=>[ad.id,ad]));
     return top.map(ad=>withThumbnailById.get(ad.id)||{...ad,thumbnailUrl:null});
   }
   async function preview(link,adId){
     if(typeof adId!=='string'||!/^\d{5,30}$/.test(adId))throw fail('Anúncio inválido.',400);
-    const detail=await graph(adId,link.access_token,{fields:'account_id'});
+    const detail=await graph(adId,link.access_token,{fields:'account_id,creative{thumbnail_url,image_url,object_story_spec,asset_feed_spec}'});
     if(String(detail.account_id)!==String(link.meta_account_id))throw fail('Anúncio não pertence à conta vinculada.',404);
-    const payload=await graph(`${adId}/previews`,link.access_token,{ad_format:'MOBILE_FEED_STANDARD'});
-    const html=payload.data?.[0]?.body;
-    if(typeof html!=='string'||html.length>250000)throw fail('Prévia indisponível.',404);
-    return {schemaVersion:1,reference:link.reference,adId,html};
+    const creative=detail.creative||{},story=creative.object_story_spec||{},videoId=story.video_data?.video_id||creative.asset_feed_spec?.videos?.[0]?.video_id;
+    let mediaType='image',mediaUrlValue=mediaUrl(creative.image_url),posterUrl=mediaUrl(creative.image_url)||mediaUrl(creative.thumbnail_url);
+    if(videoId&&/^\d{5,30}$/.test(String(videoId))){
+      mediaType='video';
+      try{const video=await graph(String(videoId),link.access_token,{fields:'source,picture'});mediaUrlValue=mediaUrl(video.source);posterUrl=mediaUrl(video.picture)||posterUrl;}catch{mediaUrlValue=null;}
+    }
+    if(!mediaUrlValue)throw fail('A Meta não disponibilizou o arquivo de mídia original para este anúncio.',404);
+    return {schemaVersion:1,reference:link.reference,adId,mediaType,mediaUrl:mediaUrlValue,posterUrl};
   }
   async function results(link,query){
     const period=range(query),account=await graph(`act_${link.meta_account_id}`,link.access_token,{fields:'currency,timezone_name'});
