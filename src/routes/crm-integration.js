@@ -9,5 +9,6 @@ const route=handler=>async(req,res)=>{try{
 }catch(error){res.status(error.statusCode||503).json({error:error.statusCode?error.message:'Integração temporariamente indisponível.'});}};
 router.get('/identity',route(async(_req,res,link)=>res.json({schemaVersion:1,reference:link.reference,clientId:link.client_id,agencyId:link.agency_id,accountLinked:true})));
 router.get('/results',route(async(req,res,link)=>res.json(await integration.results(link,req.query))));
+router.get('/ad-preview/:id',route(async(req,res,link)=>res.json(await integration.preview(link,req.params.id))));
 // No routes for changing campaigns, budgets, ads or Meta authorizations.
 module.exports=router;

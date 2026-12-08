@@ -11,6 +11,12 @@ function nonnegative(value){const n=Number(value??0);if(!Number.isFinite(n)||n<0
 function normalizeDay(row){if(row.spend==null||row.clicks==null||row.impressions==null)throw fail('Resposta incompleta da Meta.');return {day:row.date_start,spend:nonnegative(row.spend),clicks:nonnegative(row.clicks),impressions:nonnegative(row.impressions),
   metaLeads:actionCount(row.actions,['lead','onsite_conversion.lead_grouped','offsite_conversion.fb_pixel_lead']),
   conversations:actionCount(row.actions,['onsite_conversion.messaging_conversation_started_7d','messaging_conversation_started'])};}
+const RESULT_PRIORITY=['purchase','omni_purchase','lead','offsite_conversion.fb_pixel_lead','onsite_conversion.lead_grouped','onsite_conversion.messaging_conversation_started_7d','messaging_conversation_started','landing_page_view','instagram_profile_visit','onsite_conversion.view_content','follow','link_click','omni_post_engagement','page_engagement','post_engagement','video_view','comment','like'];
+function primaryResult(actions,reach){
+  for(const type of RESULT_PRIORITY){const action=(actions||[]).find(row=>row.action_type===type);if(action&&nonnegative(action.value)>0)return {results:nonnegative(action.value),resultType:type};}
+  const other=(actions||[]).filter(row=>!['omni_initiated_checkout','omni_add_to_cart'].includes(row.action_type)).map(row=>({type:row.action_type,value:nonnegative(row.value)})).filter(row=>row.value>0).sort((a,b)=>b.value-a.value)[0];
+  return other?{results:other.value,resultType:other.type}:{results:nonnegative(reach),resultType:nonnegative(reach)>0?'reach':null};
+}
 function createIntegration({db,fetchImpl=fetch,env=process.env}) {
   async function authorize(reference,key){
     if(typeof reference!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(reference)||typeof key!=='string'||!/^[a-f0-9]{64}$/i.test(key))throw fail('Conexão não autorizada.',401);
@@ -33,6 +39,36 @@ function createIntegration({db,fetchImpl=fetch,env=process.env}) {
     if(!response.ok||!payload||payload.error)throw fail('Não foi possível consultar os resultados da Meta.');
     return payload;
   }
+  async function adBreakdown(link,period){
+    const rows=[];let after;
+    for(let page=0;page<10;page++){
+      const payload=await graph(`act_${link.meta_account_id}/insights`,link.access_token,{level:'ad',fields:'ad_id,ad_name,adset_id,adset_name,campaign_id,campaign_name,spend,clicks,impressions,reach,actions,cpc,ctr',time_range:JSON.stringify({since:period.from,until:period.to}),limit:'500',...(after?{after}:{})});
+      if(!Array.isArray(payload.data))throw fail('Detalhes dos anúncios indisponíveis.');
+      for(const row of payload.data){
+        const id=String(row.ad_id||'');if(!/^\d+$/.test(id))continue;
+        const spend=nonnegative(row.spend),clicks=nonnegative(row.clicks),impressions=nonnegative(row.impressions),result=primaryResult(row.actions,row.reach);
+        rows.push({id,name:String(row.ad_name||'Anúncio sem nome'),campaignId:String(row.campaign_id||''),campaignName:String(row.campaign_name||'Campanha sem nome'),adsetId:String(row.adset_id||''),adsetName:String(row.adset_name||'Conjunto sem nome'),spend,clicks,impressions,results:result.results,resultType:result.resultType,costPerResult:result.results>0?Math.round(spend/result.results*100)/100:null,ctr:row.ctr==null?(impressions?clicks/impressions*100:0):nonnegative(row.ctr),cpc:row.cpc==null?(clicks?spend/clicks:0):nonnegative(row.cpc)});
+      }
+      if(!payload.paging?.next)break;
+      const next=payload.paging?.cursors?.after;if(!next||next===after||page===9)throw fail('Detalhes incompletos; reduza o período.');after=next;
+    }
+    const top=rows.sort((a,b)=>b.spend-a.spend||b.results-a.results).slice(0,30);
+    const thumbnailRows=await Promise.all(top.slice(0,12).map(async ad=>{
+      try{const detail=await graph(ad.id,link.access_token,{fields:'account_id,creative{thumbnail_url}'});if(String(detail.account_id)!==String(link.meta_account_id))return {...ad,thumbnailUrl:null};const thumbnail=detail.creative?.thumbnail_url||null;return {...ad,thumbnailUrl:typeof thumbnail==='string'&&thumbnail.startsWith('https://')?thumbnail:null};}
+      catch{return {...ad,thumbnailUrl:null};}
+    }));
+    const withThumbnailById=new Map(thumbnailRows.map(ad=>[ad.id,ad]));
+    return top.map(ad=>withThumbnailById.get(ad.id)||{...ad,thumbnailUrl:null});
+  }
+  async function preview(link,adId){
+    if(typeof adId!=='string'||!/^\d{5,30}$/.test(adId))throw fail('Anúncio inválido.',400);
+    const detail=await graph(adId,link.access_token,{fields:'account_id'});
+    if(String(detail.account_id)!==String(link.meta_account_id))throw fail('Anúncio não pertence à conta vinculada.',404);
+    const payload=await graph(`${adId}/previews`,link.access_token,{ad_format:'MOBILE_FEED_STANDARD'});
+    const html=payload.data?.[0]?.body;
+    if(typeof html!=='string'||html.length>250000)throw fail('Prévia indisponível.',404);
+    return {schemaVersion:1,reference:link.reference,adId,html};
+  }
   async function results(link,query){
     const period=range(query),account=await graph(`act_${link.meta_account_id}`,link.access_token,{fields:'currency,timezone_name'});
     if(!/^[A-Z]{3}$/.test(account.currency||'')||typeof account.timezone_name!=='string')throw fail('Moeda ou fuso da conta indisponíveis.');
@@ -49,8 +85,9 @@ function createIntegration({db,fetchImpl=fetch,env=process.env}) {
     const totals={spend:0,clicks:0,impressions:0,metaLeads:0,conversations:0};
     for(const day of days)for(const field of Object.keys(totals))totals[field]+=day[field];
     totals.spend=Math.round(totals.spend*100)/100;
-    return {schemaVersion:1,reference:link.reference,...period,currency:account.currency,timezone:account.timezone_name,totals,days:days.sort((a,b)=>a.day.localeCompare(b.day)),updatedAt:new Date().toISOString()};
+    let ads=[],adsState='available';try{ads=await adBreakdown(link,period);}catch{adsState='unavailable';}
+    return {schemaVersion:1,reference:link.reference,...period,currency:account.currency,timezone:account.timezone_name,totals,days:days.sort((a,b)=>a.day.localeCompare(b.day)),ads,adsState,updatedAt:new Date().toISOString()};
   }
-  return {authorize,results};
+  return {authorize,results,preview};
 }
-module.exports={range,hash,normalizeDay,createIntegration};
+module.exports={range,hash,normalizeDay,primaryResult,createIntegration};
