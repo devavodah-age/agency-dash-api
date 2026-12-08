@@ -56,10 +56,10 @@ function routerFixture(enabled){
   const res={headers:{},statusCode:200,set(k,v){this.headers[k]=v;return this;},status(n){this.statusCode=n;return this;},json(body){this.body=body;return this;}};
   return {routes,middleware,res,count:()=>authorizations};
 }
-test('rollout defaults closed before authorization and exposes only two read routes',()=>{
+test('rollout defaults closed before authorization and exposes only read routes',()=>{
   const f=routerFixture(false);f.middleware[0]({},f.res,()=>assert.fail('disabled'));
   assert.equal(f.res.statusCode,503);assert.equal(f.count(),0);
-  assert.deepEqual(Object.keys(f.routes),['/identity','/results']);
+  assert.deepEqual(Object.keys(f.routes),['/identity','/results','/ad-preview/:id']);
   assert.equal(f.res.headers['Cache-Control'],'private, no-store');
 });
 test('identity response discloses neither Meta token nor account credentials',async()=>{
